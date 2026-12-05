@@ -133,6 +133,20 @@ curl --fail -X POST http://127.0.0.1:3000/api/print \
   -d '{"text":"12mm テスト"}'
 ```
 
+## MCP
+
+The server also exposes a stateless Streamable HTTP MCP endpoint at `/mcp` (no sessions are kept
+in memory, so clients stay usable across restarts and updates):
+
+| Tool            | Arguments                                                                                       | Behaviour                                                                                                                               |
+| --------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `label_fonts`   | *(none)*                                                                                        | Lists loaded font ids and the default font id (same as `GET /api/fonts`).                                                               |
+| `label_preview` | `text`, optional `font`, `font_scale_percent`, `offset_percent`, `margin_mm`, `align`, `tape_mm` | Renders one label without touching the printer; returns `width_px`, `height_px`, `tape_px`, `length_mm` and a PNG image block.          |
+| `label_print`   | `labels` (array of strings), optional `font`, `font_scale_percent`, `offset_percent`, `margin_mm`, `align` | Prints every entry in `labels` as one job so the ~24mm leader is fed once. Use `\n` inside an entry for multiple lines on one label. |
+
+Option ranges and defaults match the JSON API (`font_scale_percent` defaults to `100` when omitted;
+pass `40` to match the browser UI).
+
 ## Development
 
 Use two terminals so Vite can provide hot module replacement while Rust handles the API.
@@ -197,15 +211,16 @@ The setting readers are in [`src/main.rs`](src/main.rs); font fallback is in
 .
 ├── .github/workflows/  # The tag-driven release
 ├── client/             # Svelte 5 page, Vite config, tests, and the npm lockfile
-├── src/                # Axum router, PT-P700 protocol (ptouch.rs), text renderer (render.rs)
+├── src/                # Axum router, MCP server (mcp.rs), PT-P700 protocol (ptouch.rs), renderer (render.rs)
 ├── fonts/              # BIZ UDPGothic (OFL) embedded into the binary
 ├── Cargo.toml          # Rust package and dependency configuration
 ├── DESIGN.md           # UI design contract
 └── rust-toolchain.toml # Pinned Rust toolchain and components
 ```
 
-The backend reserves `/api/*` for API routes. Unknown API paths return 404 instead of the frontend.
-Other unknown paths fall back to the embedded `index.html`.
+The backend reserves `/api/*` for API routes and `/mcp` for Streamable HTTP MCP requests. Unknown
+API paths return 404 instead of the frontend. Other unknown paths fall back to the embedded
+`index.html`.
 
 ## License
 

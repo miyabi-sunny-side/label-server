@@ -3,6 +3,7 @@
 //! Copyright (C) 2026 label-server contributors.
 //! Licensed under the GNU General Public License version 3 (GPL-3.0-only).
 
+mod mcp;
 pub mod ptouch;
 pub mod render;
 
@@ -333,12 +334,12 @@ impl Connector {
 }
 
 #[derive(Serialize)]
-struct PreviewResponse {
-    png_base64: String,
-    width_px: usize,
-    height_px: usize,
-    tape_px: usize,
-    length_mm: f64,
+pub(crate) struct PreviewResponse {
+    pub(crate) png_base64: String,
+    pub(crate) width_px: usize,
+    pub(crate) height_px: usize,
+    pub(crate) tape_px: usize,
+    pub(crate) length_mm: f64,
 }
 
 #[derive(Serialize)]
@@ -380,11 +381,15 @@ pub fn app(printer: Arc<dyn Printer>, catalog: Arc<FontCatalog>) -> Router {
         .route("/print", post(api_print))
         .route("/print/continuous", post(api_print_continuous))
         .fallback(api_not_found)
-        .with_state(AppState { printer, catalog });
+        .with_state(AppState {
+            printer: Arc::clone(&printer),
+            catalog: Arc::clone(&catalog),
+        });
 
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/api", api)
+        .merge(mcp::endpoint(printer, catalog))
         .fallback(client_asset)
         .layer(TraceLayer::new_for_http())
 }
@@ -436,37 +441,49 @@ fn bounded(value: Option<i64>, default: u8, min: u8, max: u8, name: &str) -> Res
         .ok_or_else(|| format!("{name} must be {min}..={max}, got {value}"))
 }
 
-/// Validates the shared options and assembles a job, or the 400 message.
-fn job_with(
-    labels: Vec<Vec<String>>,
-    font: Option<String>,
-    offset_percent: Option<i64>,
-    font_scale_percent: Option<i64>,
-    margin_mm: Option<i64>,
-    align: Option<&str>,
-) -> Result<PrintJob, String> {
+/// Shared option fields validated identically by HTTP and MCP endpoints.
+pub(crate) struct LabelOptions<'a> {
+    pub font: Option<&'a str>,
+    pub offset_percent: Option<i64>,
+    pub font_scale_percent: Option<i64>,
+    pub margin_mm: Option<i64>,
+    pub align: Option<&'a str>,
+}
+
+pub(crate) enum PreviewError {
+    Invalid(String),
+    Render(String),
+}
+
+pub(crate) enum PrintError {
+    Invalid(String),
+    Printer(String),
+}
+
+/// Validates the shared options and assembles a job, or the error message.
+fn job_with(labels: Vec<Vec<String>>, options: &LabelOptions<'_>) -> Result<PrintJob, String> {
     let offset_percent = bounded(
-        offset_percent,
+        options.offset_percent,
         DEFAULT_OFFSET_PERCENT,
         0,
         MAX_OFFSET_PERCENT,
         "offset_percent",
     )?;
     let font_scale_percent = bounded(
-        font_scale_percent,
+        options.font_scale_percent,
         DEFAULT_FONT_SCALE_PERCENT,
         MIN_FONT_SCALE_PERCENT,
         100,
         "font_scale_percent",
     )?;
     let margin_mm = bounded(
-        margin_mm,
+        options.margin_mm,
         DEFAULT_MARGIN_MM,
         ptouch::MIN_MARGIN_MM,
         ptouch::MAX_MARGIN_MM,
         "margin_mm",
     )?;
-    let align = match align {
+    let align = match options.align {
         None => render::Align::default(),
         Some(value) => render::Align::parse(value)
             .ok_or_else(|| format!("align must be left, center or right, got {value}"))?,
@@ -475,10 +492,26 @@ fn job_with(
         labels,
         offset_percent,
         margin_mm,
-        font,
+        font: options.font.map(str::to_owned),
         font_scale_percent,
         align,
     })
+}
+
+/// Assembles a job from a list of label texts (each may contain `\n` for multiple lines).
+pub(crate) fn job_from_labels(
+    raw_labels: &[String],
+    options: &LabelOptions<'_>,
+) -> Result<PrintJob, String> {
+    if raw_labels.is_empty() {
+        return Err("labels must not be empty".to_owned());
+    }
+    let mut labels = Vec::with_capacity(raw_labels.len());
+    for (index, text) in raw_labels.iter().enumerate() {
+        let lines = label_lines(text).ok_or_else(|| format!("label {} is empty", index + 1))?;
+        labels.push(lines);
+    }
+    job_with(labels, options)
 }
 
 /// Turns a request into a job, or the 400 message.
@@ -486,11 +519,13 @@ fn job_from(request: &PrintRequest) -> Result<PrintJob, String> {
     let lines = label_lines(&request.text).ok_or_else(|| "text is empty".to_owned())?;
     job_with(
         vec![lines],
-        request.font.clone(),
-        request.offset_percent,
-        request.font_scale_percent,
-        request.margin_mm,
-        request.align.as_deref(),
+        &LabelOptions {
+            font: request.font.as_deref(),
+            offset_percent: request.offset_percent,
+            font_scale_percent: request.font_scale_percent,
+            margin_mm: request.margin_mm,
+            align: request.align.as_deref(),
+        },
     )
 }
 
@@ -522,49 +557,60 @@ fn continuous_job_from(request: &ContinuousRequest) -> Result<PrintJob, String> 
     }
     job_with(
         labels,
-        request.font.clone(),
-        request.offset_percent,
-        request.font_scale_percent,
-        request.margin_mm,
-        request.align.as_deref(),
+        &LabelOptions {
+            font: request.font.as_deref(),
+            offset_percent: request.offset_percent,
+            font_scale_percent: request.font_scale_percent,
+            margin_mm: request.margin_mm,
+            align: request.align.as_deref(),
+        },
     )
 }
 
-async fn api_preview(State(state): State<AppState>, Json(request): Json<PrintRequest>) -> Response {
-    let job = match job_from(&request) {
-        Ok(job) => job,
-        Err(message) => return error(StatusCode::BAD_REQUEST, message),
-    };
-    let tape_mm = match bounded(request.tape_mm, DEFAULT_TAPE_MM, 1, 99, "tape_mm") {
-        Ok(mm) => mm,
-        Err(message) => return error(StatusCode::BAD_REQUEST, message),
-    };
+/// Renders one label into a PNG preview without touching the printer.
+pub(crate) fn preview_label(
+    catalog: &FontCatalog,
+    text: &str,
+    options: &LabelOptions<'_>,
+    tape_mm: Option<i64>,
+) -> Result<PreviewResponse, PreviewError> {
+    let lines =
+        label_lines(text).ok_or_else(|| PreviewError::Invalid("text is empty".to_owned()))?;
+    let job = job_with(vec![lines], options).map_err(PreviewError::Invalid)?;
+    let tape_mm =
+        bounded(tape_mm, DEFAULT_TAPE_MM, 1, 99, "tape_mm").map_err(PreviewError::Invalid)?;
     let Some(tape_px) = ptouch::tape_width_px(tape_mm).filter(|&px| px <= ptouch::MAX_PX) else {
-        return error(
-            StatusCode::BAD_REQUEST,
-            format!("tape_mm {tape_mm} is not a PT-P700 tape"),
-        );
+        return Err(PreviewError::Invalid(format!(
+            "tape_mm {tape_mm} is not a PT-P700 tape"
+        )));
     };
-    let bitmaps = match render_job(&state.catalog, &job, tape_px) {
-        Ok(bitmaps) => bitmaps,
-        Err(message) => return error(StatusCode::BAD_REQUEST, message),
-    };
-    // A preview request always carries exactly one label.
+    let bitmaps = render_job(catalog, &job, tape_px).map_err(PreviewError::Invalid)?;
     let Some(bitmap) = bitmaps.first() else {
-        return error(StatusCode::BAD_REQUEST, "text is empty".to_owned());
+        return Err(PreviewError::Invalid("text is empty".to_owned()));
     };
-    let png = match render::encode_png(bitmap) {
-        Ok(png) => png,
-        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
-    };
-    Json(PreviewResponse {
+    let png = render::encode_png(bitmap).map_err(PreviewError::Render)?;
+    Ok(PreviewResponse {
         png_base64: base64::engine::general_purpose::STANDARD.encode(png),
         width_px: bitmap.width,
         height_px: bitmap.height,
         tape_px,
         length_mm: length_mm(bitmap.width),
     })
-    .into_response()
+}
+
+async fn api_preview(State(state): State<AppState>, Json(request): Json<PrintRequest>) -> Response {
+    let options = LabelOptions {
+        font: request.font.as_deref(),
+        offset_percent: request.offset_percent,
+        font_scale_percent: request.font_scale_percent,
+        margin_mm: request.margin_mm,
+        align: request.align.as_deref(),
+    };
+    match preview_label(&state.catalog, &request.text, &options, request.tape_mm) {
+        Ok(preview) => Json(preview).into_response(),
+        Err(PreviewError::Invalid(message)) => error(StatusCode::BAD_REQUEST, message),
+        Err(PreviewError::Render(message)) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
 }
 
 async fn api_print(State(state): State<AppState>, Json(request): Json<PrintRequest>) -> Response {
@@ -584,16 +630,28 @@ async fn api_print_continuous(
     }
 }
 
+/// Validates the requested font and hands a job to the printer off the async runtime.
+pub(crate) async fn execute_print(
+    printer: Arc<dyn Printer>,
+    catalog: &FontCatalog,
+    job: PrintJob,
+) -> Result<String, PrintError> {
+    if let Err(id) = catalog.resolve(job.font.as_deref()) {
+        return Err(PrintError::Invalid(format!("unknown font: {id}")));
+    }
+    match tokio::task::spawn_blocking(move || printer.print(&job)).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(message)) => Err(PrintError::Printer(message)),
+        Err(join) => Err(PrintError::Printer(join.to_string())),
+    }
+}
+
 /// Hands a validated job to the printer off the async runtime.
 async fn send(state: AppState, job: PrintJob) -> Response {
-    if let Err(id) = state.catalog.resolve(job.font.as_deref()) {
-        return error(StatusCode::BAD_REQUEST, format!("unknown font: {id}"));
-    }
-    let printer = state.printer;
-    match tokio::task::spawn_blocking(move || printer.print(&job)).await {
-        Ok(Ok(output)) => Json(PrintResponse { output }).into_response(),
-        Ok(Err(message)) => error(StatusCode::BAD_GATEWAY, message),
-        Err(join) => error(StatusCode::BAD_GATEWAY, join.to_string()),
+    match execute_print(state.printer, &state.catalog, job).await {
+        Ok(output) => Json(PrintResponse { output }).into_response(),
+        Err(PrintError::Invalid(message)) => error(StatusCode::BAD_REQUEST, message),
+        Err(PrintError::Printer(message)) => error(StatusCode::BAD_GATEWAY, message),
     }
 }
 
