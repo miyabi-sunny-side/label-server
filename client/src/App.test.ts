@@ -5,13 +5,22 @@ import {
   screen,
   waitFor,
 } from "@testing-library/svelte";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "./App.svelte";
 
 describe("App", () => {
+  beforeEach(() => {
+    // Prevent Settings' startup font fetch from hitting localhost in happy-dom.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>().mockRejectedValue(new Error("offline")),
+    );
+  });
+
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
     window.history.pushState(null, "", "/");
   });
 

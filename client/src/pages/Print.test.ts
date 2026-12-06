@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+// Svelte 5's <select bind:value> queries `:checked` on <option>, which happy-dom only matches on <input>.
 import {
   cleanup,
   fireEvent,
